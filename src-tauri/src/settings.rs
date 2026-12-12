@@ -572,6 +572,13 @@ pub struct AppSettings {
     /// `overlay_position` (position `none` → style `None`).
     #[serde(default = "default_overlay_style")]
     pub overlay_style: OverlayStyle,
+    /// Fork (live-cleanup): remove spoken self-corrections, fillers and
+    /// stutters with a local model. See `ai_cleanup`.
+    #[serde(default = "default_ai_cleanup_enabled")]
+    pub ai_cleanup_enabled: bool,
+    /// Fork (live-cleanup): the model's OpenAI-compatible chat endpoint.
+    #[serde(default = "default_ai_cleanup_endpoint")]
+    pub ai_cleanup_endpoint: String,
 }
 
 fn default_model() -> String {
@@ -641,6 +648,14 @@ fn default_vad_enabled() -> bool {
 
 fn default_long_form_chunking() -> bool {
     true
+}
+
+fn default_ai_cleanup_enabled() -> bool {
+    true
+}
+
+fn default_ai_cleanup_endpoint() -> String {
+    crate::ai_cleanup::DEFAULT_ENDPOINT.to_string()
 }
 
 fn default_language_detection_window_secs() -> u32 {
@@ -1076,6 +1091,8 @@ pub fn get_default_settings() -> AppSettings {
         language_detection: LanguageDetectionMode::default(),
         language_detection_window_secs: default_language_detection_window_secs(),
         overlay_style: default_overlay_style(),
+        ai_cleanup_enabled: default_ai_cleanup_enabled(),
+        ai_cleanup_endpoint: default_ai_cleanup_endpoint(),
     }
 }
 
