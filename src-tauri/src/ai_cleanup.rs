@@ -419,13 +419,16 @@ const WARMUP: &str = "Book a table for four, no, five people on Friday.";
 /// The overlay text: (committed, tentative).
 type Emit = Box<dyn Fn(&str, &str) + Send + Sync>;
 
-/// Cleans a live stream's committed text sentence by sentence while the
-/// recording goes on, and shows the result through `emit`.
+/// Cleans a live stream's text while the recording goes on, and shows the
+/// result through `emit`.
 ///
-/// The committed text is append-only, so a finished sentence never changes;
-/// each finished sentence group with a cue ([`groups`]) is sent once, newest
-/// first, one request at a time. Results are cached by the group's text
-/// (trailing whitespace aside) so the final text can reuse them.
+/// It works on the whole line the overlay shows (committed + tentative),
+/// because corrections usually come at the end of a dictation, which is still
+/// tentative and in an unfinished sentence when the user stops. Each group
+/// with a cue ([`groups`]) is sent, newest first, one request at a time; the
+/// unfinished last sentence only once a word follows its last cue
+/// ([`cue_then_word`]). Results are cached by the group's text (trailing
+/// whitespace aside) so the final text can reuse them.
 pub struct LiveCleanup {
     shared: Arc<Shared>,
 }
@@ -438,8 +441,8 @@ struct Shared {
 
 #[derive(Default)]
 struct LiveState {
-    committed: String,
-    tentative: String,
+    /// The line as the overlay shows it: committed, a space, tentative.
+    text: String,
     /// Group text -> the text to show for it (edited, or unchanged).
     cache: HashMap<String, String>,
     /// The current groups' texts, oldest first.
@@ -456,26 +459,59 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Shows the current text with the cached corrections. Called with the
+    /// Shows the current line with the cached corrections, all as committed
+    /// text (the overlay styles tentative text the same). Called with the
     /// state locked, so emits can't overtake each other.
     fn show(&self, state: &LiveState) {
         if !state.closed {
-            (self.emit)(&render(&state.committed, &state.cache), &state.tentative);
+            (self.emit)(&render(&state.text, &state.cache), "");
         }
     }
 }
 
-/// The pieces of `committed` and how many of them are finished sentences
-/// (or line breaks); the last piece is unfinished unless it ends a sentence.
-fn finished_pieces(committed: &str) -> (Vec<String>, usize) {
-    let pieces = pieces(committed);
-    let finished = match pieces.last() {
-        Some(last) if !last.starts_with('\n') && !last.trim_end().ends_with(['.', '!', '?']) => {
-            pieces.len() - 1
+/// The line as the overlay draws it.
+fn join_line(committed: &str, tentative: &str) -> String {
+    match (committed.is_empty(), tentative.is_empty()) {
+        (false, false) => format!("{committed} {tentative}"),
+        (false, true) => committed.to_string(),
+        _ => tentative.to_string(),
+    }
+}
+
+fn is_finished(piece: &str) -> bool {
+    piece.starts_with('\n') || piece.trim_end().ends_with(['.', '!', '?'])
+}
+
+/// Whether some word follows the last cue in `text`: "Actually, no,
+/// Thursday" is ready to send, "Actually, no," isn't (sent then, the model
+/// may drop "Actually, no" before the speaker says what replaces it).
+fn cue_then_word(text: &str) -> bool {
+    let words = folded_words(text);
+    let mut last_end = None;
+    for i in 0..words.len() {
+        let cue = cue_at(&words, i);
+        if cue > 0 {
+            last_end = last_end.max(Some(i + cue));
         }
-        _ => pieces.len(),
-    };
-    (pieces, finished)
+        if is_filler(&words[i]) {
+            last_end = last_end.max(Some(i + 1));
+        }
+        if i + 1 < words.len() && words[i] == words[i + 1] {
+            last_end = last_end.max(Some(i + 2));
+        }
+    }
+    last_end.is_some_and(|end| end < words.len())
+}
+
+/// The groups of `pieces` to send now: all of them, except a group ending in
+/// an unfinished sentence that isn't [`cue_then_word`] yet.
+fn ready_groups(pieces: &[String]) -> Vec<(usize, usize)> {
+    groups(pieces)
+        .into_iter()
+        .filter(|&(_, end)| {
+            end + 1 < pieces.len() || is_finished(&pieces[end]) || cue_then_word(&pieces[end])
+        })
+        .collect()
 }
 
 /// The text of a group of pieces as it's sent and cached: trailing
@@ -484,19 +520,36 @@ fn group_key(pieces: &[String]) -> String {
     pieces.concat().trim_end().to_string()
 }
 
-/// `committed` with each finished group replaced by its cached result; a
-/// group still waiting shows as transcribed.
-fn render(committed: &str, cache: &HashMap<String, String>) -> String {
-    let (pieces, finished) = finished_pieces(committed);
-    let mut out = String::with_capacity(committed.len());
+/// The cached result for `key`, or, for a group that has grown since its
+/// last result, that result followed by the words added since.
+fn cached_for(key: &str, cache: &HashMap<String, String>) -> Option<String> {
+    if let Some(result) = cache.get(key) {
+        return Some(result.clone());
+    }
+    cache
+        .iter()
+        .filter(|(earlier, _)| {
+            key.len() > earlier.len()
+                && key.starts_with(earlier.as_str())
+                && !key[earlier.len()..].starts_with(|c: char| c.is_alphanumeric())
+        })
+        .max_by_key(|(earlier, _)| earlier.len())
+        .map(|(earlier, result)| format!("{}{}", result, &key[earlier.len()..]))
+}
+
+/// `text` with each group replaced by its cached result; a group still
+/// waiting shows as transcribed.
+fn render(text: &str, cache: &HashMap<String, String>) -> String {
+    let pieces = pieces(text);
+    let mut out = String::with_capacity(text.len());
     let mut next = 0;
-    for (start, end) in groups(&pieces[..finished]) {
+    for (start, end) in groups(&pieces) {
         out.push_str(&pieces[next..start].concat());
         let segment = pieces[start..=end].concat();
         let core = segment.trim_end();
-        match cache.get(core) {
+        match cached_for(core, cache) {
             Some(result) => {
-                out.push_str(result);
+                out.push_str(&result);
                 out.push_str(&segment[core.len()..]);
             }
             None => out.push_str(&segment),
@@ -570,16 +623,15 @@ impl LiveCleanup {
     }
 
     /// New stream text: shows it with what's corrected so far and queues
-    /// newly finished groups.
+    /// the groups that are ready.
     pub fn update(&self, committed: &str, tentative: &str) {
         let mut state = self.shared.lock();
         if state.closed {
             return;
         }
-        state.committed = committed.to_string();
-        state.tentative = tentative.to_string();
-        let (pieces, finished) = finished_pieces(committed);
-        state.wanted = groups(&pieces[..finished])
+        state.text = join_line(committed, tentative);
+        let pieces = pieces(&state.text);
+        state.wanted = ready_groups(&pieces)
             .into_iter()
             .map(|(start, end)| group_key(&pieces[start..=end]))
             .collect();
@@ -752,11 +804,11 @@ mod tests {
     }
 
     #[test]
-    fn render_shows_cached_groups_and_keeps_the_unfinished_tail() {
-        let committed = "Meet me at five. No, six. Bring the";
-        assert_eq!(render(committed, &HashMap::new()), committed);
+    fn render_shows_cached_groups() {
+        let text = "Meet me at five. No, six. Bring the";
+        assert_eq!(render(text, &HashMap::new()), text);
         let done = cache(&[("Meet me at five. No, six.", "Meet me at six.")]);
-        assert_eq!(render(committed, &done), "Meet me at six. Bring the");
+        assert_eq!(render(text, &done), "Meet me at six. Bring the");
     }
 
     #[test]
@@ -771,11 +823,46 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_sentences_are_not_sent() {
-        let (pieces, finished) = finished_pieces("Meet on Tuesday, no, Wed");
-        assert_eq!((pieces.len(), finished), (1, 0));
-        let (pieces, finished) = finished_pieces("Meet on Tuesday, no, Wednesday. ");
-        assert_eq!((pieces.len(), finished), (1, 1));
+    fn the_unfinished_sentence_waits_for_a_word_after_its_cue() {
+        assert!(!cue_then_word("Actually, no,"));
+        assert!(cue_then_word("Actually, no, Thursday"));
+        assert!(!cue_then_word("Bring the, uh,"));
+        assert!(cue_then_word("Bring the, uh, the"));
+        let p = pieces("I'll go on Wednesday. Actually, no,");
+        assert_eq!(ready_groups(&p), vec![]);
+        let p = pieces("I'll go on Wednesday. Actually, no, Thursday");
+        assert_eq!(ready_groups(&p), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn a_grown_group_shows_its_last_result_plus_the_new_words() {
+        let done = cache(&[(
+            "I'll go on Wednesday. Actually, no, Thursday",
+            "I'll go on Thursday",
+        )]);
+        assert_eq!(
+            render(
+                "I'll go on Wednesday. Actually, no, Thursday at noon",
+                &done
+            ),
+            "I'll go on Thursday at noon"
+        );
+        // Not a word boundary: "Thurs" is no prefix of "Thursday" here.
+        let partial = cache(&[(
+            "I'll go on Wednesday. Actually, no, Thurs",
+            "I'll go on Thurs",
+        )]);
+        assert_eq!(
+            render("I'll go on Wednesday. Actually, no, Thursday", &partial),
+            "I'll go on Wednesday. Actually, no, Thursday"
+        );
+    }
+
+    #[test]
+    fn the_line_joins_like_the_overlay() {
+        assert_eq!(join_line("Meet me", "at six"), "Meet me at six");
+        assert_eq!(join_line("", "at six"), "at six");
+        assert_eq!(join_line("Meet me", ""), "Meet me");
     }
 
     /// Streams a dictation word by word into the real model:
@@ -804,6 +891,38 @@ mod tests {
         assert_eq!(
             last,
             "Let's meet on Wednesday at three. Bring the slides. I'll book room 240.|"
+        );
+    }
+
+    /// The correction comes last, unfinished and partly tentative, as when the
+    /// user stops right after it. `cargo test --lib ai_cleanup -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_model_stream_correction_at_the_end() {
+        let shown: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&shown);
+        let live = LiveCleanup::start(DEFAULT_ENDPOINT, move |committed, tentative| {
+            sink.lock()
+                .unwrap()
+                .push(format!("{committed}|{tentative}"));
+        });
+        let words: Vec<&str> =
+            "So, I'm thinking I'm gonna go there on Wednesday. Actually, no, Thursday"
+                .split(' ')
+                .collect();
+        for n in 1..=words.len() {
+            // The last three words are still tentative.
+            let split = n.saturating_sub(3);
+            live.update(&words[..split].join(" "), &words[split..n].join(" "));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let last = shown.lock().unwrap().last().cloned().unwrap_or_default();
+        live.close();
+        eprintln!("last shown: {last}");
+        assert!(
+            last.starts_with("So, I'm thinking I'm gonna go there on Thursday"),
+            "{last}"
         );
     }
 }
