@@ -12,12 +12,10 @@
 //! the allowed kinds ([`plausible`]). An error, a timeout or a rejected edit
 //! leaves that text as transcribed.
 
-// Wired into the live overlay and the final text in later steps of the plan.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::sync::Notify;
 
 use log::{debug, info};
 use once_cell::sync::Lazy;
@@ -32,26 +30,8 @@ pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8766/v1/chat/completions";
 /// Fewer words than this are never sent.
 const MIN_WORDS: usize = 3;
 
-/// How [`clean`] reaches the model and how long it may wait.
-#[derive(Clone, Debug)]
-pub struct CleanupConfig {
-    /// OpenAI-compatible `/v1/chat/completions` URL.
-    pub endpoint: String,
-    /// Per request; past it the sentence stays as transcribed.
-    pub request_timeout: Duration,
-    /// For one whole text.
-    pub budget: Duration,
-}
-
-impl CleanupConfig {
-    pub fn new(endpoint: impl Into<String>) -> Self {
-        Self {
-            endpoint: endpoint.into(),
-            request_timeout: Duration::from_secs(4),
-            budget: Duration::from_secs(6),
-        }
-    }
-}
+/// How long one request may take; past it the group stays as transcribed.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 
 const SYSTEM_PROMPT: &str = r#"You edit dictated text. Someone spoke it aloud and a speech recognizer wrote it down. Return the text they meant to write.
 
@@ -365,48 +345,12 @@ pub async fn clean_sentence(
 }
 
 /// `text` with self-corrections, fillers and stutters removed where the
-/// model's edits pass [`plausible`]; otherwise unchanged.
-pub async fn clean(text: &str, config: &CleanupConfig) -> String {
-    if WORD.find_iter(text).count() < MIN_WORDS {
-        return text.to_string();
-    }
-    let mut pieces = pieces(text);
-    let deadline = Instant::now() + config.budget;
-    let mut counts = (0, 0, 0);
-    for (start, end) in groups(&pieces).into_iter().rev() {
-        let segment: String = pieces[start..=end].concat();
-        let core = segment.trim_end();
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left <= Duration::from_millis(200) {
-            info!("AI cleanup ran out of time");
-            break;
-        }
-        let timeout = left.min(config.request_timeout);
-        match clean_sentence(&config.endpoint, core, timeout).await {
-            Ok((edited, outcome)) => {
-                match outcome {
-                    Outcome::Edited => counts.0 += 1,
-                    Outcome::Unchanged => counts.1 += 1,
-                    Outcome::Rejected => counts.2 += 1,
-                }
-                if outcome == Outcome::Edited {
-                    let replacement = format!("{}{}", edited, &segment[core.len()..]);
-                    pieces.splice(start..=end, std::iter::once(replacement));
-                }
-            }
-            Err(e) => {
-                info!("AI cleanup skipped: {}", e);
-                break;
-            }
-        }
-    }
-    if counts != (0, 0, 0) {
-        info!(
-            "AI cleanup: {} edited, {} unchanged, {} rejected",
-            counts.0, counts.1, counts.2
-        );
-    }
-    pieces.concat()
+/// model's edits pass [`plausible`]; otherwise unchanged. For a text that had
+/// no live cleanup; `budget` is for the whole text. Handy itself uses
+/// [`LiveCleanup::quiet`]; this is for the tests.
+#[cfg(test)]
+async fn clean(endpoint: &str, text: &str, budget: Duration) -> String {
+    LiveCleanup::quiet(endpoint).finish(text, budget).await
 }
 
 // ── Live: corrections while the user talks ───────────────────────────────
@@ -437,6 +381,8 @@ struct Shared {
     endpoint: String,
     emit: Emit,
     state: Mutex<LiveState>,
+    /// Woken after each request, for [`LiveCleanup::finish`].
+    progress: Notify,
 }
 
 #[derive(Default)]
@@ -574,7 +520,7 @@ fn next_job(state: &LiveState) -> Option<String> {
 /// recording ends or the model can't be reached.
 async fn work(shared: Arc<Shared>, mut job: String) {
     loop {
-        let result = clean_sentence(&shared.endpoint, &job, Duration::from_secs(4)).await;
+        let result = clean_sentence(&shared.endpoint, &job, REQUEST_TIMEOUT).await;
         let mut state = shared.lock();
         match result {
             Ok((shown, outcome)) => {
@@ -594,12 +540,14 @@ async fn work(shared: Arc<Shared>, mut job: String) {
         } else {
             next_job(&state)
         };
+        if next.is_none() {
+            state.busy = false;
+        }
+        drop(state);
+        shared.progress.notify_waiters();
         match next {
             Some(key) => job = key,
-            None => {
-                state.busy = false;
-                return;
-            }
+            None => return,
         }
     }
 }
@@ -610,16 +558,92 @@ impl LiveCleanup {
         endpoint: impl Into<String>,
         emit: impl Fn(&str, &str) + Send + Sync + 'static,
     ) -> Self {
-        let shared = Arc::new(Shared {
-            endpoint: endpoint.into(),
-            emit: Box::new(emit),
-            state: Mutex::new(LiveState {
-                busy: true,
-                ..LiveState::default()
+        let cleanup = Self::new(endpoint, emit);
+        cleanup.shared.lock().busy = true;
+        tauri::async_runtime::spawn(work(Arc::clone(&cleanup.shared), WARMUP.to_string()));
+        cleanup
+    }
+
+    /// For a recording that had no live text: [`finish`](Self::finish) does
+    /// all the work, and nothing is shown.
+    pub fn quiet(endpoint: impl Into<String>) -> Self {
+        Self::new(endpoint, |_: &str, _: &str| {})
+    }
+
+    fn new(endpoint: impl Into<String>, emit: impl Fn(&str, &str) + Send + Sync + 'static) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                endpoint: endpoint.into(),
+                emit: Box::new(emit),
+                state: Mutex::new(LiveState::default()),
+                progress: Notify::new(),
             }),
-        });
-        tauri::async_runtime::spawn(work(Arc::clone(&shared), WARMUP.to_string()));
-        Self { shared }
+        }
+    }
+
+    /// The recording's final text, cleaned: groups already cleaned while it
+    /// went on are reused, the rest are sent now, and whatever is still
+    /// waiting after `budget` stays as transcribed. Each result is shown as
+    /// it lands; then the cleanup closes.
+    pub async fn finish(&self, text: &str, budget: Duration) -> String {
+        if WORD.find_iter(text).count() < MIN_WORDS {
+            self.close();
+            return text.to_string();
+        }
+        let deadline = tokio::time::Instant::now() + budget;
+        let pieces = pieces(text);
+        let wanted: Vec<String> = groups(&pieces)
+            .into_iter()
+            .map(|(start, end)| group_key(&pieces[start..=end]))
+            .collect();
+        {
+            let mut state = self.shared.lock();
+            if state.closed {
+                return text.to_string();
+            }
+            state.text = text.to_string();
+            state.wanted = wanted.clone();
+            let reused = wanted
+                .iter()
+                .filter(|key| state.cache.contains_key(*key))
+                .count();
+            info!(
+                "AI cleanup of the final text: {} groups, {} cleaned while recording",
+                wanted.len(),
+                reused
+            );
+            self.shared.show(&state);
+            if !state.busy && !state.failed {
+                if let Some(job) = next_job(&state) {
+                    state.busy = true;
+                    tauri::async_runtime::spawn(work(Arc::clone(&self.shared), job));
+                }
+            }
+        }
+        loop {
+            let progress = self.shared.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            {
+                let state = self.shared.lock();
+                let waiting = wanted.iter().any(|key| !state.cache.contains_key(key));
+                if !waiting || state.failed || !state.busy {
+                    break;
+                }
+            }
+            if tokio::time::timeout_at(deadline, progress).await.is_err() {
+                info!(
+                    "AI cleanup of the final text ran out of time; the rest stays as transcribed"
+                );
+                break;
+            }
+        }
+        let mut state = self.shared.lock();
+        let cleaned = render(text, &state.cache);
+        state.text = text.to_string();
+        self.shared.show(&state);
+        state.closed = true;
+        cleaned
     }
 
     /// New stream text: shows it with what's corrected so far and queues
@@ -646,18 +670,16 @@ impl LiveCleanup {
         }
     }
 
-    /// Ends the recording's cleanup and returns its results (group text ->
-    /// text to use). Results that arrive later are dropped.
-    pub fn close(&self) -> HashMap<String, String> {
-        let mut state = self.shared.lock();
-        state.closed = true;
-        std::mem::take(&mut state.cache)
+    /// Ends the recording's cleanup: nothing more is sent or shown.
+    pub fn close(&self) {
+        self.shared.lock().closed = true;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn plausible_accepts_only_allowed_deletions() {
@@ -739,9 +761,9 @@ mod tests {
 
     #[tokio::test]
     async fn no_server_leaves_text_alone() {
-        let config = CleanupConfig::new("http://127.0.0.1:9/v1/chat/completions");
+        let endpoint = "http://127.0.0.1:9/v1/chat/completions";
         let text = "Meet on Tuesday, no, Wednesday at three.";
-        assert_eq!(clean(text, &config).await, text);
+        assert_eq!(clean(endpoint, text, Duration::from_secs(6)).await, text);
     }
 
     /// Against the real model: `cargo test --lib ai_cleanup -- --ignored`
@@ -780,14 +802,11 @@ mod tests {
             ("Rename the branch to feature login, I mean feature auth.", Some("Rename the branch to feature auth.")),
             ("Meet me at five. No, six. Bring the slides.", Some("Meet me at six. Bring the slides.")),
         ];
-        let mut config = CleanupConfig::new(DEFAULT_ENDPOINT);
-        config.request_timeout = Duration::from_secs(30);
-        config.budget = Duration::from_secs(60);
         let mut failures = Vec::new();
         for (text, want) in cases {
             let want = want.unwrap_or(text);
             let started = Instant::now();
-            let got = clean(text, &config).await;
+            let got = clean(DEFAULT_ENDPOINT, text, Duration::from_secs(60)).await;
             eprintln!("{:5.2}s {}", started.elapsed().as_secs_f32(), text);
             if got != want {
                 failures.push(format!("{text:?}\n   got:  {got:?}\n   want: {want:?}"));
@@ -865,6 +884,48 @@ mod tests {
         assert_eq!(join_line("Meet me", ""), "Meet me");
     }
 
+    #[tokio::test]
+    async fn finish_reuses_live_results_without_asking_again() {
+        // Port 9 answers nothing: any request would fail and leave the text.
+        let live = LiveCleanup::quiet("http://127.0.0.1:9/v1/chat/completions");
+        live.shared
+            .lock()
+            .cache
+            .insert("Meet me at five. No, six.".into(), "Meet me at six.".into());
+        let text = "Meet me at five. No, six. Bring the slides.";
+        let started = Instant::now();
+        let cleaned = live.finish(text, Duration::from_secs(3)).await;
+        assert_eq!(cleaned, "Meet me at six. Bring the slides.");
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn a_closed_cleanup_shows_and_changes_nothing() {
+        let shown: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&shown);
+        let live = LiveCleanup::new("http://127.0.0.1:9/v1/chat/completions", move |c, t| {
+            sink.lock().unwrap().push(format!("{c}|{t}"));
+        });
+        live.shared
+            .lock()
+            .cache
+            .insert("Meet me at five. No, six.".into(), "Meet me at six.".into());
+        live.close();
+        let text = "Meet me at five. No, six.";
+        assert_eq!(live.finish(text, Duration::from_secs(3)).await, text);
+        live.update(text, "");
+        assert!(shown.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn finish_gives_up_when_the_model_is_unreachable() {
+        let live = LiveCleanup::quiet("http://127.0.0.1:9/v1/chat/completions");
+        let text = "Meet me at five. No, six. Bring the, uh, slides.";
+        let started = Instant::now();
+        assert_eq!(live.finish(text, Duration::from_secs(3)).await, text);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
     /// Streams a dictation word by word into the real model:
     /// `cargo test --lib ai_cleanup -- --ignored` with `handy-llm.service` up.
     #[tokio::test]
@@ -886,8 +947,8 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
         let last = shown.lock().unwrap().last().cloned().unwrap_or_default();
-        let results = live.close();
-        eprintln!("results: {results:#?}\nlast shown: {last}");
+        live.close();
+        eprintln!("last shown: {last}");
         assert_eq!(
             last,
             "Let's meet on Wednesday at three. Bring the slides. I'll book room 240.|"
@@ -918,11 +979,21 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
         let last = shown.lock().unwrap().last().cloned().unwrap_or_default();
-        live.close();
-        eprintln!("last shown: {last}");
+        eprintln!("last shown live: {last}");
         assert!(
             last.starts_with("So, I'm thinking I'm gonna go there on Thursday"),
             "{last}"
         );
+        // The final text adds a period; its group is sent again at release.
+        let started = Instant::now();
+        let text = "So, I'm thinking I'm gonna go there on Wednesday. Actually, no, Thursday.";
+        let cleaned = live.finish(text, Duration::from_secs(3)).await;
+        eprintln!(
+            "final in {:.2}s: {cleaned}",
+            started.elapsed().as_secs_f32()
+        );
+        assert_eq!(cleaned, "So, I'm thinking I'm gonna go there on Thursday.");
+        let last = shown.lock().unwrap().last().cloned().unwrap_or_default();
+        assert_eq!(last, format!("{cleaned}|"));
     }
 }

@@ -1,3 +1,4 @@
+use crate::ai_cleanup::LiveCleanup;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
@@ -199,6 +200,24 @@ where
             tokio::time::timeout(CANCELLATION_POLL_INTERVAL, operation.as_mut()).await
         {
             return Some(result);
+        }
+    }
+}
+
+/// Fork (live-cleanup): how long typing waits after release for the AI
+/// cleanup of what the live cleanup hasn't done yet, and for a recording
+/// that had none.
+const AI_CLEANUP_AFTER_LIVE: Duration = Duration::from_millis(2500);
+const AI_CLEANUP_WITHOUT_LIVE: Duration = Duration::from_secs(6);
+
+/// Fork (live-cleanup): closes a recording's [`LiveCleanup`] however its
+/// output handling ends, so a cancelled one can't show a late correction.
+struct AiCleanupGuard(Option<Arc<LiveCleanup>>);
+
+impl Drop for AiCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(cleanup) = &self.0 {
+            cleanup.close();
         }
     }
 }
@@ -788,6 +807,7 @@ impl ShortcutAction for TranscribeAction {
                     // as an error, so it never starts a batch run.
                     let transcription_time = Instant::now();
                     let transcription_result = tm.transcribe_recording(samples);
+                    let ai_cleanup = AiCleanupGuard(tm.take_live_cleanup());
 
                     // Await WAV save and verify
                     let wav_saved = match wav_handle.await {
@@ -831,6 +851,41 @@ impl ShortcutAction for TranscribeAction {
                                 utils::redact_text(&transcription)
                             );
 
+                            // Fork (live-cleanup): the AI cleanup of the
+                            // final text, reusing what was cleaned while
+                            // recording. History keeps the transcript as heard.
+                            let settings = get_settings(&ah);
+                            let output = if settings.ai_cleanup_enabled {
+                                let (cleanup, budget) = match &ai_cleanup.0 {
+                                    Some(live) => (Arc::clone(live), AI_CLEANUP_AFTER_LIVE),
+                                    None => (
+                                        Arc::new(LiveCleanup::quiet(
+                                            settings.ai_cleanup_endpoint.clone(),
+                                        )),
+                                        AI_CLEANUP_WITHOUT_LIVE,
+                                    ),
+                                };
+                                let cleaning_time = Instant::now();
+                                let Some(cleaned) = complete_unless_cancelled(
+                                    cleanup.finish(&transcription, budget),
+                                    || rm.was_cancelled_since(cancel_generation),
+                                )
+                                .await
+                                else {
+                                    debug!("Transcription operation cancelled during AI cleanup");
+                                    utils::hide_recording_overlay(&ah);
+                                    set_tray_state(&ah, TrayIconState::Idle);
+                                    return;
+                                };
+                                debug!(
+                                    "AI cleanup of the final text took {:?}",
+                                    cleaning_time.elapsed()
+                                );
+                                cleaned
+                            } else {
+                                transcription.clone()
+                            };
+
                             if post_process {
                                 if use_streaming_overlay {
                                     tm.emit_stream_working(StreamWorkKind::Polishing);
@@ -839,7 +894,7 @@ impl ShortcutAction for TranscribeAction {
                                 }
                             }
                             let Some(processed) = complete_unless_cancelled(
-                                process_transcription_output(&ah, &transcription, post_process),
+                                process_transcription_output(&ah, &output, post_process),
                                 || rm.was_cancelled_since(cancel_generation),
                             )
                             .await

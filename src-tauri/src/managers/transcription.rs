@@ -278,6 +278,9 @@ pub struct TranscriptionManager {
     /// Handy's spoken-language detector, loaded in this process on first
     /// use and unloaded with the model.
     language_detector: Arc<LanguageDetector>,
+    /// Fork (live-cleanup): a finished stream's AI cleanup, waiting for the
+    /// recording's final text (see [`Self::take_live_cleanup`]).
+    finished_cleanup: Arc<Mutex<Option<Arc<crate::ai_cleanup::LiveCleanup>>>>,
 }
 
 impl TranscriptionManager {
@@ -299,6 +302,7 @@ impl TranscriptionManager {
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             job_active: Arc::new(AtomicBool::new(false)),
             language_detector: Arc::new(LanguageDetector::default()),
+            finished_cleanup: Arc::new(Mutex::new(None)),
         };
 
         // Start the idle watcher
@@ -965,6 +969,30 @@ impl TranscriptionManager {
     /// worker for it.
     pub fn cancel_transcription(&self) {
         self.engine.cancel();
+    }
+
+    /// Fork (live-cleanup): keeps a finished stream's AI cleanup for its
+    /// final text, closing any earlier one nobody took.
+    fn hand_off_cleanup(&self, cleanup: Option<Arc<crate::ai_cleanup::LiveCleanup>>) {
+        let earlier = std::mem::replace(
+            &mut *self
+                .finished_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            cleanup,
+        );
+        if let Some(earlier) = earlier {
+            earlier.close();
+        }
+    }
+
+    /// Fork (live-cleanup): the AI cleanup of the recording just transcribed,
+    /// if it streamed; its results so far are reused for the final text.
+    pub fn take_live_cleanup(&self) -> Option<Arc<crate::ai_cleanup::LiveCleanup>> {
+        self.finished_cleanup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// Emit a working-phase event to the streaming overlay (spinner + label).

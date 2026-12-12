@@ -1,5 +1,8 @@
 //! Optional user hook: `<app data dir>/hooks/transcription` receives the text
 //! about to be pasted on stdin, and its stdout is pasted instead.
+//!
+//! Fork (live-cleanup): when Handy's own AI cleanup is on, the hook runs with
+//! `HANDY_AI_CLEANUP=done`, so a hook with its own AI step can skip it.
 
 use anyhow::Context;
 use log::error;
@@ -24,14 +27,21 @@ pub async fn apply(app: &AppHandle, text: String) -> String {
         return text;
     }
 
-    run(&hook, &text).await.unwrap_or_else(|e| {
-        error!("Transcription hook failed, using original text: {:#}", e);
-        text
-    })
+    let ai_cleanup_done = crate::settings::get_settings(app).ai_cleanup_enabled;
+    run(&hook, &text, ai_cleanup_done)
+        .await
+        .unwrap_or_else(|e| {
+            error!("Transcription hook failed, using original text: {:#}", e);
+            text
+        })
 }
 
-async fn run(hook: &Path, text: &str) -> anyhow::Result<String> {
-    let mut child = Command::new(hook)
+async fn run(hook: &Path, text: &str, ai_cleanup_done: bool) -> anyhow::Result<String> {
+    let mut command = Command::new(hook);
+    if ai_cleanup_done {
+        command.env("HANDY_AI_CLEANUP", "done");
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -141,8 +141,8 @@ fn finish_chunks(
     }
 }
 
-/// Closes a session's [`LiveCleanup`] when the session ends, including a
-/// cancelled one that never reaches `finish`.
+/// Closes a session's [`LiveCleanup`] when the session ends without a
+/// result, such as a cancel; with one, `finish` hands it on for the final text.
 struct CleanupGuard(Option<Arc<LiveCleanup>>);
 
 impl CleanupGuard {
@@ -163,8 +163,8 @@ impl Drop for CleanupGuard {
 /// to the overlay.
 struct StreamSession<'a> {
     tm: &'a TranscriptionManager,
-    /// Fork (live-cleanup): AI cleanup of the live text; closed when the
-    /// session ends, however it ends.
+    /// Fork (live-cleanup): AI cleanup of the live text; handed on for the
+    /// final text when the session finishes, closed otherwise.
     cleanup: CleanupGuard,
     model_id: String,
     stream: StreamHandle,
@@ -184,7 +184,9 @@ impl<'a> StreamSession<'a> {
     ) -> Option<Self> {
         let output_language = setup.output_language(settings, None);
 
-        // Fork (live-cleanup): corrections shown while the user talks.
+        // Fork (live-cleanup): corrections shown while the user talks. An
+        // earlier recording's cleanup nobody took ends here.
+        tm.hand_off_cleanup(None);
         let cleanup = settings.ai_cleanup_enabled.then(|| {
             let app_handle = tm.app_handle.clone();
             Arc::new(LiveCleanup::start(
@@ -258,9 +260,7 @@ impl<'a> StreamSession<'a> {
         self.stream.feed(pcm);
     }
 
-    fn finish(self) -> Result<Option<Decoded>, EngineError> {
-        // Corrections still on their way would land on the working spinner.
-        self.cleanup.close();
+    fn finish(mut self) -> Result<Option<Decoded>, EngineError> {
         let result = match self.stream.finalize(self.want_language) {
             // After finalize the committed prefix holds the full text;
             // display() = committed + tentative is the safe read.
@@ -298,6 +298,11 @@ impl<'a> StreamSession<'a> {
             _ => 0,
         };
         lock_perf(&self.perf).log_finalized(chars);
+        // Fork (live-cleanup): its results so far serve the final text, even
+        // one transcribed in batch.
+        if result.is_ok() {
+            self.tm.hand_off_cleanup(self.cleanup.0.take());
+        }
         result
     }
 }
