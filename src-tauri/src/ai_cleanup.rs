@@ -15,7 +15,8 @@
 // Wired into the live overlay and the final text in later steps of the plan.
 #![allow(dead_code)]
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use log::{debug, info};
@@ -271,22 +272,23 @@ fn pieces(text: &str) -> Vec<String> {
 }
 
 /// Index ranges (inclusive) to send: each piece with a cue, plus the sentence
-/// before it in the same paragraph ("at five. No, six.").
+/// before it in the same paragraph ("at five. No, six."), unless that one is
+/// already in a group. So a group is at most two sentences, however many cue
+/// sentences follow each other, which keeps every request short (live, each
+/// would otherwise resend everything since the first cue).
 fn groups(pieces: &[String]) -> Vec<(usize, usize)> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for (i, piece) in pieces.iter().enumerate() {
         if piece.starts_with('\n') || !has_cue(piece) {
             continue;
         }
-        let start = if i > 0 && !pieces[i - 1].starts_with('\n') {
+        let previous_taken = ranges.last().is_some_and(|&(_, end)| end + 1 == i);
+        let start = if i > 0 && !previous_taken && !pieces[i - 1].starts_with('\n') {
             i - 1
         } else {
             i
         };
-        match ranges.last_mut() {
-            Some(last) if start <= last.1 + 1 => last.1 = i,
-            _ => ranges.push((start, i)),
-        }
+        ranges.push((start, i));
     }
     ranges
 }
@@ -405,6 +407,200 @@ pub async fn clean(text: &str, config: &CleanupConfig) -> String {
         );
     }
     pieces.concat()
+}
+
+// ── Live: corrections while the user talks ───────────────────────────────
+
+/// Sent when a recording starts, so the system prompt is already processed
+/// (cached by llama-server) when the first real sentence arrives: a cold
+/// request took 1.9 s, a warm one 0.25–0.6 s.
+const WARMUP: &str = "Book a table for four, no, five people on Friday.";
+
+/// The overlay text: (committed, tentative).
+type Emit = Box<dyn Fn(&str, &str) + Send + Sync>;
+
+/// Cleans a live stream's committed text sentence by sentence while the
+/// recording goes on, and shows the result through `emit`.
+///
+/// The committed text is append-only, so a finished sentence never changes;
+/// each finished sentence group with a cue ([`groups`]) is sent once, newest
+/// first, one request at a time. Results are cached by the group's text
+/// (trailing whitespace aside) so the final text can reuse them.
+pub struct LiveCleanup {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    endpoint: String,
+    emit: Emit,
+    state: Mutex<LiveState>,
+}
+
+#[derive(Default)]
+struct LiveState {
+    committed: String,
+    tentative: String,
+    /// Group text -> the text to show for it (edited, or unchanged).
+    cache: HashMap<String, String>,
+    /// The current groups' texts, oldest first.
+    wanted: Vec<String>,
+    busy: bool,
+    /// The model couldn't be reached; no more requests this recording.
+    failed: bool,
+    /// The recording ended; nothing more is shown.
+    closed: bool,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, LiveState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Shows the current text with the cached corrections. Called with the
+    /// state locked, so emits can't overtake each other.
+    fn show(&self, state: &LiveState) {
+        if !state.closed {
+            (self.emit)(&render(&state.committed, &state.cache), &state.tentative);
+        }
+    }
+}
+
+/// The pieces of `committed` and how many of them are finished sentences
+/// (or line breaks); the last piece is unfinished unless it ends a sentence.
+fn finished_pieces(committed: &str) -> (Vec<String>, usize) {
+    let pieces = pieces(committed);
+    let finished = match pieces.last() {
+        Some(last) if !last.starts_with('\n') && !last.trim_end().ends_with(['.', '!', '?']) => {
+            pieces.len() - 1
+        }
+        _ => pieces.len(),
+    };
+    (pieces, finished)
+}
+
+/// The text of a group of pieces as it's sent and cached: trailing
+/// whitespace off.
+fn group_key(pieces: &[String]) -> String {
+    pieces.concat().trim_end().to_string()
+}
+
+/// `committed` with each finished group replaced by its cached result; a
+/// group still waiting shows as transcribed.
+fn render(committed: &str, cache: &HashMap<String, String>) -> String {
+    let (pieces, finished) = finished_pieces(committed);
+    let mut out = String::with_capacity(committed.len());
+    let mut next = 0;
+    for (start, end) in groups(&pieces[..finished]) {
+        out.push_str(&pieces[next..start].concat());
+        let segment = pieces[start..=end].concat();
+        let core = segment.trim_end();
+        match cache.get(core) {
+            Some(result) => {
+                out.push_str(result);
+                out.push_str(&segment[core.len()..]);
+            }
+            None => out.push_str(&segment),
+        }
+        next = end + 1;
+    }
+    out.push_str(&pieces[next..].concat());
+    out
+}
+
+/// The newest wanted group without a result yet.
+fn next_job(state: &LiveState) -> Option<String> {
+    state
+        .wanted
+        .iter()
+        .rev()
+        .find(|key| !state.cache.contains_key(*key))
+        .cloned()
+}
+
+/// Works through the queue one request at a time until it's empty, the
+/// recording ends or the model can't be reached.
+async fn work(shared: Arc<Shared>, mut job: String) {
+    loop {
+        let result = clean_sentence(&shared.endpoint, &job, Duration::from_secs(4)).await;
+        let mut state = shared.lock();
+        match result {
+            Ok((shown, outcome)) => {
+                if outcome == Outcome::Edited {
+                    debug!("Live AI cleanup edited a sentence");
+                }
+                state.cache.insert(job, shown);
+                shared.show(&state);
+            }
+            Err(e) => {
+                info!("Live AI cleanup stopped for this recording: {}", e);
+                state.failed = true;
+            }
+        }
+        let next = if state.closed || state.failed {
+            None
+        } else {
+            next_job(&state)
+        };
+        match next {
+            Some(key) => job = key,
+            None => {
+                state.busy = false;
+                return;
+            }
+        }
+    }
+}
+
+impl LiveCleanup {
+    /// Starts a recording's cleanup and warms the model up.
+    pub fn start(
+        endpoint: impl Into<String>,
+        emit: impl Fn(&str, &str) + Send + Sync + 'static,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            endpoint: endpoint.into(),
+            emit: Box::new(emit),
+            state: Mutex::new(LiveState {
+                busy: true,
+                ..LiveState::default()
+            }),
+        });
+        tauri::async_runtime::spawn(work(Arc::clone(&shared), WARMUP.to_string()));
+        Self { shared }
+    }
+
+    /// New stream text: shows it with what's corrected so far and queues
+    /// newly finished groups.
+    pub fn update(&self, committed: &str, tentative: &str) {
+        let mut state = self.shared.lock();
+        if state.closed {
+            return;
+        }
+        state.committed = committed.to_string();
+        state.tentative = tentative.to_string();
+        let (pieces, finished) = finished_pieces(committed);
+        state.wanted = groups(&pieces[..finished])
+            .into_iter()
+            .map(|(start, end)| group_key(&pieces[start..=end]))
+            .collect();
+        self.shared.show(&state);
+        if state.busy || state.failed {
+            return;
+        }
+        if let Some(job) = next_job(&state) {
+            state.busy = true;
+            drop(state);
+            tauri::async_runtime::spawn(work(Arc::clone(&self.shared), job));
+        }
+    }
+
+    /// Ends the recording's cleanup and returns its results (group text ->
+    /// text to use). Results that arrive later are dropped.
+    pub fn close(&self) -> HashMap<String, String> {
+        let mut state = self.shared.lock();
+        state.closed = true;
+        std::mem::take(&mut state.cache)
+    }
 }
 
 #[cfg(test)]
@@ -546,5 +742,68 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    fn cache(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn render_shows_cached_groups_and_keeps_the_unfinished_tail() {
+        let committed = "Meet me at five. No, six. Bring the";
+        assert_eq!(render(committed, &HashMap::new()), committed);
+        let done = cache(&[("Meet me at five. No, six.", "Meet me at six.")]);
+        assert_eq!(render(committed, &done), "Meet me at six. Bring the");
+    }
+
+    #[test]
+    fn cue_sentences_in_a_row_stay_in_short_groups() {
+        let p = pieces("Meet me at five. No, six. No, Wednesday. Bring it, uh, today.");
+        assert_eq!(groups(&p), vec![(0, 1), (2, 2), (3, 3)]);
+        let done = cache(&[("Meet me at five. No, six.", "Meet me at six.")]);
+        assert_eq!(
+            render("Meet me at five. No, six. No, Wednesday. ", &done),
+            "Meet me at six. No, Wednesday. "
+        );
+    }
+
+    #[test]
+    fn unfinished_sentences_are_not_sent() {
+        let (pieces, finished) = finished_pieces("Meet on Tuesday, no, Wed");
+        assert_eq!((pieces.len(), finished), (1, 0));
+        let (pieces, finished) = finished_pieces("Meet on Tuesday, no, Wednesday. ");
+        assert_eq!((pieces.len(), finished), (1, 1));
+    }
+
+    /// Streams a dictation word by word into the real model:
+    /// `cargo test --lib ai_cleanup -- --ignored` with `handy-llm.service` up.
+    #[tokio::test]
+    #[ignore]
+    async fn live_model_stream() {
+        let shown: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&shown);
+        let live = LiveCleanup::start(DEFAULT_ENDPOINT, move |committed, tentative| {
+            sink.lock()
+                .unwrap()
+                .push(format!("{committed}|{tentative}"));
+        });
+        let text = "Let's meet on Tuesday, no, Wednesday at three. Bring the, uh, the slides. \
+                    I'll book room 204, I mean 240.";
+        let words: Vec<&str> = text.split(' ').collect();
+        for n in 1..=words.len() {
+            live.update(&words[..n].join(" "), "");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let last = shown.lock().unwrap().last().cloned().unwrap_or_default();
+        let results = live.close();
+        eprintln!("results: {results:#?}\nlast shown: {last}");
+        assert_eq!(
+            last,
+            "Let's meet on Wednesday at three. Bring the slides. I'll book room 240.|"
+        );
     }
 }

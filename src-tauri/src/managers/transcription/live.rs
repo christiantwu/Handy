@@ -13,6 +13,7 @@ use super::{
     emit_stream_text, join_chunks, lock_perf, PreviewScript, RunOutcome, RunSetup,
     StreamFinalizeReply, StreamPerf, TranscriptionManager,
 };
+use crate::ai_cleanup::LiveCleanup;
 use crate::audio_toolkit::OutputLanguageEvidence;
 use crate::engine_supervisor::{EngineError, LoadedInfo, StreamHandle, StreamProgress};
 use crate::settings::{get_settings, AppSettings};
@@ -140,10 +141,31 @@ fn finish_chunks(
     }
 }
 
+/// Closes a session's [`LiveCleanup`] when the session ends, including a
+/// cancelled one that never reaches `finish`.
+struct CleanupGuard(Option<Arc<LiveCleanup>>);
+
+impl CleanupGuard {
+    fn close(&self) {
+        if let Some(cleanup) = &self.0 {
+            cleanup.close();
+        }
+    }
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// A stream the model decodes as audio arrives, with preview text emitted
 /// to the overlay.
 struct StreamSession<'a> {
     tm: &'a TranscriptionManager,
+    /// Fork (live-cleanup): AI cleanup of the live text; closed when the
+    /// session ends, however it ends.
+    cleanup: CleanupGuard,
     model_id: String,
     stream: StreamHandle,
     perf: Arc<Mutex<StreamPerf>>,
@@ -162,11 +184,23 @@ impl<'a> StreamSession<'a> {
     ) -> Option<Self> {
         let output_language = setup.output_language(settings, None);
 
+        // Fork (live-cleanup): corrections shown while the user talks.
+        let cleanup = settings.ai_cleanup_enabled.then(|| {
+            let app_handle = tm.app_handle.clone();
+            Arc::new(LiveCleanup::start(
+                settings.ai_cleanup_endpoint.clone(),
+                move |committed: &str, tentative: &str| {
+                    emit_stream_text(&app_handle, committed, tentative)
+                },
+            ))
+        });
+
         // Feed results arrive on the engine's thread; this callback only
         // converts and emits preview text.
         let perf = Arc::new(Mutex::new(StreamPerf::new()));
         let on_progress = {
             let perf = Arc::clone(&perf);
+            let cleanup = cleanup.clone();
             let app_handle = tm.app_handle.clone();
             let preview_script = PreviewScript::new(settings.chinese_script, &output_language);
             move |progress: StreamProgress| {
@@ -177,7 +211,10 @@ impl<'a> StreamSession<'a> {
                     perf.record_emit();
                     let (committed, tentative) =
                         preview_script.convert(&text.committed, &text.tentative);
-                    emit_stream_text(&app_handle, &committed, &tentative);
+                    match &cleanup {
+                        Some(cleanup) => cleanup.update(&committed, &tentative),
+                        None => emit_stream_text(&app_handle, &committed, &tentative),
+                    }
                 }
                 perf.maybe_log();
             }
@@ -208,6 +245,7 @@ impl<'a> StreamSession<'a> {
         );
         Some(Self {
             tm,
+            cleanup: CleanupGuard(cleanup),
             model_id: model_id.to_string(),
             stream,
             perf,
@@ -221,6 +259,8 @@ impl<'a> StreamSession<'a> {
     }
 
     fn finish(self) -> Result<Option<Decoded>, EngineError> {
+        // Corrections still on their way would land on the working spinner.
+        self.cleanup.close();
         let result = match self.stream.finalize(self.want_language) {
             // After finalize the committed prefix holds the full text;
             // display() = committed + tentative is the safe read.
