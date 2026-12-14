@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use log::{debug, error, info};
-use transcribe_cpp::StreamOptions;
+use transcribe_cpp::{ParakeetBufferedStreamOptions, StreamExtension, StreamOptions};
 
 use super::chunked::{ChunkSetup, ChunkedDecode, PendingSetup};
 use super::policy::LiveDecode;
@@ -227,18 +227,35 @@ impl<'a> StreamSession<'a> {
         // result, and the caller falls back to batch transcription.
         // StreamOptions::default() uses CommitPolicy::Auto and lets the
         // family pick its own streaming strategy (no family-specific ext).
-        let stream = match tm.engine.start_stream(
-            setup.run_options.clone(),
-            StreamOptions::default(),
-            on_progress,
-        ) {
-            Ok(stream) => stream,
-            Err(e) => {
-                error!("Failed to begin stream: {}", e);
-                tm.forget_model_if_engine_dropped(model_id, &e.to_string());
-                return None;
-            }
-        };
+        // Fork (live-cleanup): a shorter chunk and lookahead when set. Only
+        // Parakeet Unified takes these; another model would refuse them.
+        let mut stream_options = StreamOptions::default();
+        let (chunk_ms, right_ms) = (settings.live_stream_chunk_ms, settings.live_stream_right_ms);
+        if model_id.contains("parakeet-unified") && (chunk_ms.is_some() || right_ms.is_some()) {
+            info!(
+                "Live stream chunk {:?} ms, right context {:?} ms",
+                chunk_ms, right_ms
+            );
+            stream_options.family = Some(StreamExtension::ParakeetBuffered(
+                ParakeetBufferedStreamOptions {
+                    left_ms: None,
+                    chunk_ms,
+                    right_ms,
+                },
+            ));
+        }
+        let stream =
+            match tm
+                .engine
+                .start_stream(setup.run_options.clone(), stream_options, on_progress)
+            {
+                Ok(stream) => stream,
+                Err(e) => {
+                    error!("Failed to begin stream: {}", e);
+                    tm.forget_model_if_engine_dropped(model_id, &e.to_string());
+                    return None;
+                }
+            };
 
         tm.stream_active.store(true, Ordering::Release);
         info!(

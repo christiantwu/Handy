@@ -579,6 +579,14 @@ pub struct AppSettings {
     /// Fork (live-cleanup): the model's OpenAI-compatible chat endpoint.
     #[serde(default = "default_ai_cleanup_endpoint")]
     pub ai_cleanup_endpoint: String,
+    /// Fork (live-cleanup): chunk and right-context lengths (ms) for a
+    /// Parakeet Unified stream, from the model's presets in the catalog.
+    /// Smaller shows live text sooner and is less accurate; `None` keeps
+    /// the model's default (1040 + 1040, about 2 s behind the voice).
+    #[serde(default)]
+    pub live_stream_chunk_ms: Option<i32>,
+    #[serde(default)]
+    pub live_stream_right_ms: Option<i32>,
 }
 
 fn default_model() -> String {
@@ -1093,6 +1101,8 @@ pub fn get_default_settings() -> AppSettings {
         overlay_style: default_overlay_style(),
         ai_cleanup_enabled: default_ai_cleanup_enabled(),
         ai_cleanup_endpoint: default_ai_cleanup_endpoint(),
+        live_stream_chunk_ms: None,
+        live_stream_right_ms: None,
     }
 }
 
