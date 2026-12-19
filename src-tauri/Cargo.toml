@@ -208,6 +208,10 @@ transcribe-cpp = { version = "0.6.0", default-features = false, features = [
 [patch.crates-io]
 tao = { git = "https://github.com/cjpais/tao", rev = "c3bee28c1d446d95f08c95c3b6f8d4bde052b876" }
 tao-macros = { git = "https://github.com/cjpais/tao", rev = "c3bee28c1d446d95f08c95c3b6f8d4bde052b876" }
+# Fork only: handy-keys 0.3.5 vendored with a Linux fix (a modifier the listener
+# never hears released stays latched and blocks every hotkey without it). Drop
+# this when upstream handy-keys carries the fix; see vendor/handy-keys/FORK.md.
+handy-keys = { path = "vendor/handy-keys" }
 
 [dev-dependencies]
 tempfile = "3"
