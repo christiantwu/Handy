@@ -35,6 +35,14 @@
 //! keys are held. Stale modifiers are cleared with synthetic release
 //! events, sharing `release_events` with the Windows listener.
 //!
+//! Reconciliation also adopts modifiers the kernel reports held, including
+//! on devices another process has grabbed (keyd, input-remapper), whose
+//! events this listener never receives. A remapper usually re-emits a
+//! *different* key (keyd: physical Super as Alt), so the adopted modifier's
+//! release never reaches us. To recover from that and any other missed
+//! release, tracked modifiers are also re-checked every
+//! `STALE_MODIFIER_CHECK` while any is held; that check only ever releases.
+//!
 //! # Shutdown
 //!
 //! Dropping the listener flips the shared `running` flag; the poll loop
@@ -52,6 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use evdev::raw_stream::RawDevice;
 use evdev::uinput::VirtualDevice;
@@ -72,6 +81,14 @@ const DEV_INPUT: &str = "/dev/input";
 /// Upper bound on how long shutdown and hotplug pickup can lag: the poll
 /// loop re-checks the `running` flag at least this often.
 const POLL_TIMEOUT_MS: i32 = 100;
+
+/// While any modifier is tracked as held, the loop re-checks it against the
+/// kernel's key state at most this often and releases what no device still
+/// holds (see `release_stale_modifiers`). Without it a missed release stays
+/// latched until the next device removal or SYN_DROPPED, and every hotkey
+/// without that modifier stops matching meanwhile. One EVIOCGKEY per open
+/// device, and only while a modifier is tracked.
+const STALE_MODIFIER_CHECK: Duration = Duration::from_millis(250);
 
 /// The side-specific modifier keys we track, paired with their evdev
 /// codes. Ordered to match `state::MODIFIER_RELEASE_ORDER`.
@@ -527,6 +544,16 @@ fn physical_modifiers(devices: &[OpenDevice]) -> Modifiers {
 /// tracking press/release state recover; missed presses are adopted
 /// silently and ride along on the next real event.
 fn reconcile_modifiers(state: &mut LinuxState, physical: Modifiers) {
+    release_stale_modifiers(state, physical);
+    state.listener.current_modifiers |= physical & RECONCILABLE & !state.listener.current_modifiers;
+}
+
+/// Release the tracked modifiers that no open device reports held, without
+/// adopting anything. Safe at any point between drains: a press we haven't
+/// read yet isn't tracked, so it isn't touched; a release we haven't read
+/// yet clears the modifier a moment early, and the real release then
+/// changes nothing.
+fn release_stale_modifiers(state: &mut LinuxState, physical: Modifiers) {
     for event in release_events(
         state.listener.current_modifiers,
         stale_modifiers(state.listener.current_modifiers, physical),
@@ -534,12 +561,23 @@ fn reconcile_modifiers(state: &mut LinuxState, physical: Modifiers) {
         state.listener.current_modifiers = event.modifiers;
         let _ = state.listener.event_sender.send(event);
     }
-    state.listener.current_modifiers |= physical & RECONCILABLE & !state.listener.current_modifiers;
     // A modifier no longer physically held anywhere can't produce a
     // release event that would need blocking; drop its stale blocked bit
     // (e.g. left by a keyboard unplugged mid-hold) so a later forwarded
     // press on another keyboard is never paired with a blocked release.
     state.blocked_modifiers &= physical;
+}
+
+/// The periodic check behind `STALE_MODIFIER_CHECK`: a no-op while no
+/// modifier is tracked or the last check is recent.
+fn check_stale_modifiers(state: &mut LinuxState, devices: &[OpenDevice], last: &mut Instant) {
+    if (state.listener.current_modifiers & RECONCILABLE).is_empty()
+        || last.elapsed() < STALE_MODIFIER_CHECK
+    {
+        return;
+    }
+    *last = Instant::now();
+    release_stale_modifiers(state, physical_modifiers(devices));
 }
 
 /// The poll loop: one pollfd per device plus the inotify watch, re-checking
@@ -551,7 +589,12 @@ fn run_loop(
     mut state: LinuxState,
     running: Arc<AtomicBool>,
 ) {
+    let mut last_stale_check = Instant::now();
     while running.load(Ordering::SeqCst) {
+        // Every queued event has been drained by now, so the kernel's key
+        // state is not behind what we've processed.
+        check_stale_modifiers(&mut state, &devices, &mut last_stale_check);
+
         let mut pollfds = Vec::with_capacity(devices.len() + 1);
         pollfds.push(libc::pollfd {
             fd: inotify.as_raw_fd(),
@@ -1074,6 +1117,73 @@ mod tests {
             state.listener.current_modifiers,
             Modifiers::SHIFT_LEFT | Modifiers::CTRL_RIGHT
         );
+    }
+
+    #[test]
+    fn release_stale_clears_but_never_adopts() {
+        let (mut state, rx) = state_and_receiver();
+        state.listener.current_modifiers = Modifiers::CMD_LEFT | Modifiers::SHIFT_LEFT;
+        state.blocked_modifiers = Modifiers::CMD_LEFT;
+
+        release_stale_modifiers(&mut state, Modifiers::SHIFT_LEFT | Modifiers::CTRL_RIGHT);
+
+        let event = recv_event(&rx);
+        assert_eq!(event.changed_modifier, Some(Modifiers::CMD_LEFT));
+        assert!(!event.is_key_down);
+        assert_eq!(event.modifiers, Modifiers::SHIFT_LEFT);
+        assert!(rx.try_recv().is_err());
+        // Ctrl is held somewhere but was never heard: not adopted.
+        assert_eq!(state.listener.current_modifiers, Modifiers::SHIFT_LEFT);
+        assert_eq!(state.blocked_modifiers, Modifiers::empty());
+    }
+
+    #[test]
+    fn modifier_adopted_from_a_remapped_keyboard_does_not_latch() {
+        // keyd grabs the physical keyboard and re-emits physical Super as
+        // Alt. A device removal reconciles while Super is held: CMD_LEFT is
+        // adopted from the grabbed keyboard's key state, and its release
+        // never reaches us (keyd releases Alt).
+        let (mut state, rx) = state_and_receiver();
+        process_key(&mut state, KeyCode::KEY_LEFTALT, KEY_PRESSED);
+        reconcile_modifiers(&mut state, Modifiers::CMD_LEFT | Modifiers::OPT_LEFT);
+        process_key(&mut state, KeyCode::KEY_LEFTALT, KEY_RELEASED);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(state.listener.current_modifiers, Modifiers::CMD_LEFT);
+
+        // The periodic check sees no device holding Super any more.
+        release_stale_modifiers(&mut state, Modifiers::empty());
+        assert_eq!(recv_event(&rx).changed_modifier, Some(Modifiers::CMD_LEFT));
+
+        // A lone F14 carries no modifiers again, so an "f14" hotkey matches.
+        process_key(&mut state, KeyCode::KEY_F14, KEY_PRESSED);
+        let event = recv_event(&rx);
+        assert_eq!(event.key, Some(Key::F14));
+        assert_eq!(event.modifiers, Modifiers::empty());
+    }
+
+    #[test]
+    fn stale_check_is_skipped_while_no_modifier_is_tracked_or_too_soon() {
+        let (mut state, rx) = state_and_receiver();
+        let mut last = Instant::now() - STALE_MODIFIER_CHECK;
+        check_stale_modifiers(&mut state, &[], &mut last);
+        assert!(
+            last.elapsed() >= STALE_MODIFIER_CHECK,
+            "no modifier: no check"
+        );
+
+        state.listener.current_modifiers = Modifiers::CTRL_LEFT;
+        let mut last = Instant::now();
+        check_stale_modifiers(&mut state, &[], &mut last);
+        assert_eq!(
+            state.listener.current_modifiers,
+            Modifiers::CTRL_LEFT,
+            "too soon"
+        );
+
+        let mut last = Instant::now() - STALE_MODIFIER_CHECK;
+        check_stale_modifiers(&mut state, &[], &mut last);
+        assert_eq!(state.listener.current_modifiers, Modifiers::empty());
+        assert_eq!(recv_event(&rx).changed_modifier, Some(Modifiers::CTRL_LEFT));
     }
 
     #[test]
